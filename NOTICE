@@ -1,0 +1,12 @@
+Meizu Charge Control
+
+The implementation in this repository is an adaptation for Meizu 18-series
+devices. The earlier QSC module used as a behavioral reference identified its
+author as "top大佬(酷安)". The source package available during this project did
+not include a license. This repository does not claim to relicense, represent,
+or grant rights to that earlier project. The QSC package itself is not included
+here. Contact that author for permission to reuse or redistribute their code.
+
+The MIT license in LICENSE applies to the original implementation and
+documentation in this repository, not to third-party names, marks, or material
+for which the repository author does not hold the necessary rights.

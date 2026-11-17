@@ -3,6 +3,12 @@
 适用于 **魅族 18 / 18 Pro / 18s**（高通 pmic_glink + 魅族 charger 扩展）的
 Magisk / KernelSU / APatch 模块，实现「到设定电量停充、落到设定电量恢复」的循环。
 
+## 许可与来源
+
+本仓库原创实现和文档按 [MIT License](LICENSE) 授权，允许修改和再分发；分发时请保留版权及许可声明。
+旧 QSC 模块仅作为行为参考，其作者标注为“top大佬(酷安)”，原包未附许可证；本仓库不代表旧项目，
+也不对其代码授予许可。来源说明见 [NOTICE](NOTICE)，贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
+
 ## 为什么原 QSC 模块无效
 
 原模块靠 find 扫一批通用 sysfs 节点（batt_slate_mode、input_suspend、
