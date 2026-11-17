@@ -1,0 +1,39 @@
+#!/sbin/sh
+# Magisk / KernelSU / APatch 兼容安装入口
+umask 022
+OUTFD=$2
+ZIPFILE=$3
+
+ui_print() { echo "$1"; }
+
+mount /data 2>/dev/null
+
+if [ -f /data/adb/magisk/util_functions.sh ]; then
+	. /data/adb/magisk/util_functions.sh
+	install_module
+	exit 0
+fi
+
+# 非 Magisk（如 APatch / KernelSU）：手动解包部署
+MODID=meizu_charge_control
+DST=/data/adb/modules/$MODID
+WORK=/data/local/tmp/mcc_install
+
+ui_print "- 使用通用方式安装到 $DST"
+rm -rf "$WORK"
+mkdir -p "$WORK"
+unzip -o "$ZIPFILE" -d "$WORK" >/dev/null 2>&1
+if [ ! -f "$WORK/module.prop" ]; then
+	ui_print "- 解包失败，请改用 root 管理器直接安装本 zip"
+	exit 1
+fi
+
+mkdir -p "$DST"
+cp -rf "$WORK"/. "$DST"/
+chmod 0755 "$DST/qsc.sh" "$DST/service.sh" "$DST/uninstall.sh" \
+	"$DST/customize.sh" "$DST/META-INF/com/google/android/update-binary" 2>/dev/null
+chmod 0644 "$DST/config.conf" "$DST/module.prop" 2>/dev/null
+rm -rf "$WORK"
+
+ui_print "- 已安装，重启后自动生效"
+exit 0

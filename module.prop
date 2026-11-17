@@ -1,0 +1,6 @@
+id=meizu_charge_control
+name=魅族定量停充 (Meizu Charge Control)
+version=1.3.0
+versionCode=4
+author=handsomelong
+description=[ 未知 ] 到达指定电量自动停充、落到指定电量自动恢复充电；有 USB 供电但网络共享未运行时自动重置 USB（最多 2 次）。魅族 18 系列专用节点适配。

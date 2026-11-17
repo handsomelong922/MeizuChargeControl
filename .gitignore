@@ -1,0 +1,11 @@
+# Runtime files created by the module on-device
+*.log
+*.pid
+state
+disable
+off
+
+# Local editor and OS files
+.DS_Store
+Thumbs.db
+Desktop.ini
