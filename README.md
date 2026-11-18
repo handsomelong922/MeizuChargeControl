@@ -3,12 +3,6 @@
 适用于 **魅族 18 / 18 Pro / 18s**（高通 pmic_glink + 魅族 charger 扩展）的
 Magisk / KernelSU / APatch 模块，实现「到设定电量停充、落到设定电量恢复」的循环。
 
-## 许可与来源
-
-本仓库原创实现和文档按 [MIT License](LICENSE) 授权，允许修改和再分发；分发时请保留版权及许可声明。
-旧 QSC 模块仅作为行为参考，其作者标注为“top大佬(酷安)”，原包未附许可证；本仓库不代表旧项目，
-也不对其代码授予许可。来源说明见 [NOTICE](NOTICE)，贡献方式见 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
 ## 为什么原 QSC 模块无效
 
 原模块靠 find 扫一批通用 sysfs 节点（batt_slate_mode、input_suspend、
@@ -48,9 +42,6 @@ cmd_discharging 有三个坑，都实测过：
 - temperature_start：温度 <= 该值恢复（建议比日常待机温度低 2℃ 以上）
 - resume_timeout：恢复充电最长等待秒数
 - loop_interval：主循环间隔秒数
-- usb_retry_switch：USB 自动恢复开关，1 开启（默认），0 关闭；不影响定量停充
-- usb_retry_wait：USB 有供电但未启用 RNDIS/USB 网络共享时的端口重置等待秒数，默认 30
-- usb_retry_max：USB 端口重置最大次数，默认 2，上限为 2（设为 0 可关闭）
 
 ## 状态查看
 
@@ -61,23 +52,6 @@ cmd_discharging 有三个坑，都实测过：
 
     su -c 'touch /data/adb/modules/meizu_charge_control/off'
     su -c 'rm /data/adb/modules/meizu_charge_control/off'
-
-## 路由器上电后的 USB 恢复
-
-模块额外监测 USB 外部供电和 Android Tethering 服务的下游接口状态。
-只有 `dumpsys tethering` 中 `rndis0` 等 RNDIS 接口处于 `TetheredState` 且 `lastError = 0`，
-才认为 USB 网络共享已启动。`sys.usb.state=rndis,adb` 只是 gadget 配置，不能单独证明共享可用。
-有外部供电但 Tethering 未报告成功时，等待 `usb_retry_wait` 秒后调用
-`svc usb resetUsbGadget` 重置/重新枚举 USB gadget；之后仍未成功则按相同间隔重试，
-最多 `usb_retry_max` 次（最多两次）。这会短暂断开 USB 数据连接（包括 ADB），但不会重启手机、
-改变已配置的 USB 功能或写入充电控制节点。
-配置位于 `config.conf`：等待值限制为 1-3600 秒，重试次数限制为 0-2 次。修改后无需重启，
-USB 看护脚本会在之后的检查中读取新配置。
-
-日志：`/data/adb/modules/meizu_charge_control/usb-retry.log`，记录 gadget 配置、Tethering
-接口状态/错误，以及每次重置命令的结果。重置只能让系统重新枚举，不能代替用户打开 USB 网络共享；
-若共享被系统设置关闭，重试不会擅自开启它。
-本功能与主控服务一同在模块启动后运行；模块安装或更新不要求为了测试而强制重启手机。
 
 ## 恢复原状
 
