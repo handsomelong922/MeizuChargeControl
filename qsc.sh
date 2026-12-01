@@ -22,9 +22,13 @@
 #              间隔 3 秒以上重试即可成功
 #      特性 C：读回值会锁存（放电期间读回为 1），可用来判断当前是否在放电
 #
-# 3) 组合方案（本模块采用，已实测）：
-#      hlos=1 锁死「不充电」，再每 8 秒把 cmd_discharging 置 1 强制真放电
-#      -> usb/online 保持 0，charge_counter 持续下降
+# 3) 两种控制模式（config.conf 的 bypass_mode）
+#    bypass_mode=1  纯旁路直供（默认，Battery Idle Mode）
+#      hlos=1 锁死「不充电」，cmd_discharging 始终保持 0
+#      -> 充电器直接给主板和热点供电，电池不充不放
+#      -> 适合 24 小时插电的热点机，电量稳定停在 power_stop 附近
+#    bypass_mode=0  强制放电循环（旧版行为）
+#      hlos=1 锁死「不充电」，再每 pulse_interval 秒把 cmd_discharging 置 1
 #      -> 手机真的在耗电，可以一路耗到 power_start 再恢复
 #
 # 4) 停充后 usb/online = 0，所以「是否插着充电器」只能用 VBUS 电压判断
@@ -70,9 +74,21 @@ wr() {
 	return $?
 }
 
+# cmd_discharging 的写入是同步等固件 ACK，已为 0 时不要再写，避免 -110
+ensure_disch_zero() {
+	[ "$(rd "$N_DISCH")" = "0" ] && return 0
+	wr "$N_DISCH" 0
+	return $?
+}
+
 is_num() {
-	case "$1" in
-	'' | *[!0-9-]*) return 1 ;;
+	_n=$1
+	case "$_n" in
+	-) return 1 ;;
+	-*) _n=${_n#-} ;;
+	esac
+	case "$_n" in
+	'' | *[!0-9]*) return 1 ;;
 	esac
 	return 0
 }
@@ -117,10 +133,16 @@ is_stopped() {
 }
 
 # ---------------------------------------------------------------- 停 / 充
-# 进入停充：先锁住旁路，再触发放电
+# 进入停充：先锁住旁路；仅旧版模式才触发放电
+# 参数：1 = 旁路直供（cmd_discharging 保持 0）；0 = 强制放电
 enter_stop() {
+	_bypass=$1
 	wr "$N_HOLD" 1 || return 1
-	wr "$N_DISCH" 1
+	if [ "$_bypass" = "1" ]; then
+		ensure_disch_zero
+	else
+		wr "$N_DISCH" 1
+	fi
 	i=0
 	while [ $i -lt 10 ]; do
 		sleep 1
@@ -133,11 +155,16 @@ enter_stop() {
 	return 0
 }
 
-# 停充期间保持：旁路保持 1，并按需脉冲放电
+# 停充期间保持：旁路保持 1；旁路模式确保放电为 0，旧版模式维持放电
 hold_stop() {
+	_bypass=$1
 	[ "$(rd "$N_HOLD")" = "1" ] || wr "$N_HOLD" 1
-	if [ "$(rd "$N_DISCH")" != "1" ]; then
-		wr "$N_DISCH" 1
+	if [ "$_bypass" = "1" ]; then
+		ensure_disch_zero
+	else
+		if [ "$(rd "$N_DISCH")" != "1" ]; then
+			wr "$N_DISCH" 1
+		fi
 	fi
 }
 
@@ -150,7 +177,7 @@ start_charge() {
 	wr "$N_HOLD" 0
 	i=0
 	while [ $i -lt "$_to" ]; do
-		wr "$N_DISCH" 0
+		ensure_disch_zero
 		if [ "$(rd "$N_USB_ON")" = "1" ]; then
 			wr "$N_HOLD" 0
 			return 0
@@ -166,7 +193,7 @@ start_charge() {
 	wr "$N_HOLD" 0
 	i=0
 	while [ $i -lt 4 ]; do
-		wr "$N_DISCH" 0
+		ensure_disch_zero
 		sleep 3
 		if [ "$(rd "$N_USB_ON")" = "1" ]; then
 			return 0
@@ -199,9 +226,30 @@ if [ -f "$PIDF" ]; then
 fi
 echo "$$" >"$PIDF" 2>/dev/null
 
+# 退出清理：无论正常退出还是被 kill，都把两个控制节点清零
+_cleaned=0
+cleanup() {
+	[ "$_cleaned" = "1" ] && return 0
+	_cleaned=1
+	ensure_disch_zero
+	wr "$N_HOLD" 0
+	if [ "$(rd "$PIDF")" = "$$" ]; then
+		rm -f "$PIDF" 2>/dev/null
+	fi
+}
+
+# 注意：mksh/bash 的信号 trap 返回后会继续执行主循环，
+# 必须显式 exit，否则清理完立刻又被下一轮写回 hlos=1
+on_signal() {
+	cleanup
+	exit 0
+}
+trap cleanup 0
+trap on_signal INT TERM HUP
+
 # 启动先归零，避免上次遗留状态导致充不进电
 wr "$N_HOLD" 0
-wr "$N_DISCH" 0
+ensure_disch_zero
 
 # 状态文件格式：charging | stopped:level | stopped:temp
 st=$(rd "$STATEF")
@@ -221,6 +269,59 @@ pulse_tick=0
 stop_reason="$reason"
 [ "$state" = "stopped" ] && [ -z "$stop_reason" ] && stop_reason=level
 
+mode_name() {
+	if [ "$bypass" = "1" ]; then
+		echo "旁路直供"
+	else
+		echo "强制放电"
+	fi
+}
+
+# 停充保持：旁路模式只维持 hlos=1；旧版模式额外维持放电脉冲
+hold_and_pulse() {
+	hold_stop "$bypass"
+	if [ "$bypass" = "1" ]; then
+		pulse_tick=0
+		return 0
+	fi
+	pulse_tick=$((pulse_tick + loop))
+	if [ "$pulse_tick" -ge "$pulse" ]; then
+		pulse_tick=0
+		wr "$N_DISCH" 1
+	fi
+}
+
+refresh_desc() {
+	if [ -n "$temp" ]; then
+		_t="${temp}℃"
+	else
+		_t="温度读取失败"
+	fi
+	if [ "$state" = "charging" ]; then
+		if [ "$bypass" = "1" ]; then
+			_d="[ 充电中 ] 电量 ${cap}%，到 ${stop}% 转旁路直供"
+		else
+			_d="[ 充电中 ] 电量 ${cap}%，到 ${stop}% 停充"
+		fi
+	elif [ "$bypass" = "1" ]; then
+		if [ "$stop_reason" = "temp" ]; then
+			_d="[ 温控旁路停充 ] 电量 ${cap}%（${_t}），降到 ${tstart}℃ 恢复"
+		else
+			_d="[ 旁路直供中 (${cap}%) ] 电池不充不放，<= ${start}% 补电"
+		fi
+	else
+		if [ "$stop_reason" = "temp" ]; then
+			_d="[ 温控停充中 ] 电量 ${cap}%（${_t}），降到 ${tstart}℃ 恢复"
+		else
+			_d="[ 停充中 ] 电量 ${cap}%，到 ${start}% 恢复"
+		fi
+	fi
+	if [ "$last_desc" != "$_d" ]; then
+		set_desc "$_d"
+		last_desc="$_d"
+	fi
+}
+
 # ---------------------------------------------------------------- 主循环
 while true; do
 	loop=$(cfg loop_interval 5)
@@ -231,17 +332,31 @@ while true; do
 	is_num "$pulse" || pulse=8
 	[ "$pulse" -lt 5 ] && pulse=5
 
+	bypass=$(cfg bypass_mode 1)
+	case "$bypass" in
+	0 | 1) ;;
+	*) bypass=1 ;;
+	esac
+
 	cap=$(rd "$N_CAP")
+	is_num "$cap" || cap=""
 	traw=$(rd "$N_TEMP")
 
-	stop=$(cfg power_stop 80)
-	start=$(cfg power_start 40)
+	stop=$(cfg power_stop 55)
+	start=$(cfg power_start 50)
 	tsw=$(cfg temperature_switch 1)
 	tstop=$(cfg temperature_stop 45)
-	tstart=$(cfg temperature_start 40)
+	tstart=$(cfg temperature_start 37)
 
-	is_num "$stop" || stop=80
-	is_num "$start" || start=40
+	is_num "$stop" || stop=55
+	is_num "$start" || start=50
+	is_num "$tstop" || tstop=45
+	is_num "$tstart" || tstart=37
+
+	# 恢复温度必须低于停充温度，否则会停充/恢复反复抖动
+	if [ "$tstart" -ge "$tstop" ]; then
+		tstart=$((tstop - 5))
+	fi
 
 	temp=""
 	if is_num "$traw"; then
@@ -255,11 +370,17 @@ while true; do
 
 	# ---- 模块总开关 ----
 	if [ -f "$MODDIR/off" ] || [ -f "$MODDIR/disable" ]; then
-		if [ "$state" = "stopped" ]; then
-			start_charge >/dev/null 2>&1
+		if [ "$state" = "stopped" ] || [ "$(rd "$N_HOLD")" != "0" ] || [ "$(rd "$N_DISCH")" != "0" ]; then
+			# 未插电时不必等 usb/online 重新上线，直接清零即可
+			if is_plugged; then
+				start_charge >/dev/null 2>&1
+			fi
+			ensure_disch_zero
+			wr "$N_HOLD" 0
 			state=charging
+			stop_reason=""
 			save_state
-			log "模块已关闭，恢复充电"
+			log "模块已关闭，恢复充电并清零控制节点"
 		fi
 		if [ "$last_desc" != "off" ]; then
 			set_desc "[ 已关闭 ] 删除模块目录下的 off 文件即可启用"
@@ -271,12 +392,13 @@ while true; do
 
 	# ---- 未插电 ----
 	if ! is_plugged; then
-		if [ "$state" = "stopped" ]; then
-			wr "$N_DISCH" 0
+		if [ "$state" = "stopped" ] || [ "$(rd "$N_HOLD")" != "0" ] || [ "$(rd "$N_DISCH")" != "0" ]; then
+			ensure_disch_zero
 			wr "$N_HOLD" 0
 			state=charging
+			stop_reason=""
 			save_state
-			log "充电器已拔出，状态复位"
+			log "充电器已拔出，恢复充电并清零控制节点"
 		fi
 		if [ "$last_desc" != "unplug" ]; then
 			set_desc "[ 未插电 ] 电量 ${cap}%"
@@ -288,71 +410,107 @@ while true; do
 	fi
 
 	# ---- 温度保护优先 ----
+	# 温控被关闭后，遗留的温控停充状态降级为电量停充，避免状态卡死
+	if [ "$tsw" != "1" ] && [ "$stop_reason" = "temp" ]; then
+		stop_reason=level
+		save_state
+		log "温控已关闭，温控停充状态转为电量停充"
+	fi
+
+	# 温控停充期间温度读不到：按「仍处于高温」处理，只维持停充不放电
+	if [ "$state" = "stopped" ] && [ "$stop_reason" = "temp" ] && [ "$tsw" = "1" ] && [ -z "$temp" ]; then
+		hold_and_pulse
+		refresh_desc
+		sleep "$loop"
+		continue
+	fi
+
 	if [ "$tsw" = "1" ] && [ -n "$temp" ]; then
-		if [ "$state" = "charging" ] && [ "$temp" -ge "$tstop" ]; then
-			if enter_stop; then
-				state=stopped
-				stop_reason=temp
-				save_state
-				log "温度 ${temp}℃ >= ${tstop}℃，停止充电"
+		# 高温：最高优先级，无论电量多少立即进入停充
+		if [ "$temp" -ge "$tstop" ]; then
+			if [ "$state" = "charging" ]; then
+				if enter_stop "$bypass"; then
+					state=stopped
+					stop_reason=temp
+					pulse_tick=0
+					save_state
+					log "温度 ${temp}℃ >= ${tstop}℃，进入$(mode_name)停充"
+				fi
+			else
+				if [ "$stop_reason" != "temp" ]; then
+					stop_reason=temp
+					save_state
+					log "温度 ${temp}℃ >= ${tstop}℃，切换为温控停充"
+				fi
+				hold_and_pulse
 			fi
+			refresh_desc
 			sleep "$loop"
 			continue
 		fi
-		# 只有「因温度停充」才由降温恢复；
-		# 因电量停充的不能被温度逻辑提前放行，否则两者互相拉扯
-		if [ "$state" = "stopped" ] && [ "$stop_reason" = "temp" ] && [ "$temp" -le "$tstart" ]; then
-			if start_charge; then
+
+		# 因温度停充：未降到 temperature_start 之前绝不恢复
+		if [ "$state" = "stopped" ] && [ "$stop_reason" = "temp" ]; then
+			if [ "$temp" -gt "$tstart" ]; then
+				hold_and_pulse
+				refresh_desc
+				sleep "$loop"
+				continue
+			fi
+			if [ -n "$cap" ] && [ "$cap" -ge "$stop" ]; then
+				# 已降温但电量仍在停充线以上，转为电量停充继续旁路
+				stop_reason=level
+				save_state
+				log "温度 ${temp}℃ 已降至 ${tstart}℃，电量 ${cap}% >= ${stop}%，保持停充"
+				hold_and_pulse
+			elif start_charge; then
 				state=charging
 				stop_reason=""
+				pulse_tick=0
 				save_state
-				log "温度 ${temp}℃ <= ${tstart}℃，恢复充电"
+				log "温度 ${temp}℃ 已降至 ${tstart}℃，电量 ${cap}%，恢复充电"
 			fi
+			refresh_desc
 			sleep "$loop"
 			continue
 		fi
+	fi
+
+	# ---- 电量控制 ----
+	# 恢复补电只要求「未处于高温保护区间」：
+	# temperature_start 是「因温度停充」的恢复线，不能拿来当补电门槛，
+	# 否则热点机常态 38-41℃ 永远降不到 37℃，会一直卡在 power_start 不补电。
+	temp_ok=0
+	if [ "$tsw" != "1" ] || [ -z "$temp" ] || [ "$temp" -lt "$tstop" ]; then
+		temp_ok=1
 	fi
 
 	if [ "$state" = "charging" ]; then
 		if [ -n "$cap" ] && [ "$cap" -ge "$stop" ]; then
-			if enter_stop; then
+			if enter_stop "$bypass"; then
 				state=stopped
 				stop_reason=level
-				save_state
-				log "电量 ${cap}% >= ${stop}%，停止充电（转电池放电）"
 				pulse_tick=0
+				save_state
+				log "电量 ${cap}% >= ${stop}%，进入$(mode_name)停充"
 			fi
 		fi
 	else
-		if [ -n "$cap" ] && [ "$cap" -le "$start" ]; then
+		if [ "$temp_ok" = "1" ] && [ -n "$cap" ] && [ "$cap" -le "$start" ]; then
 			if start_charge; then
 				state=charging
 				stop_reason=""
+				pulse_tick=0
 				save_state
 				log "电量 ${cap}% <= ${start}%，恢复充电"
 			fi
 		else
-			# 停充看护：旁路保持 + 周期脉冲维持真放电
-			hold_stop
-			pulse_tick=$((pulse_tick + loop))
-			if [ "$pulse_tick" -ge "$pulse" ]; then
-				pulse_tick=0
-				wr "$N_DISCH" 1
-			fi
+			# 停充看护：旁路模式只保持 hlos=1，旧版模式维持放电脉冲
+			hold_and_pulse
 		fi
 	fi
 
-	# 统一刷新状态描述
-	if [ "$state" = "charging" ]; then
-		_d="[ 充电中 ] 电量 ${cap}%，到 ${stop}% 停充"
-	else
-		_d="[ 停充中 ] 电量 ${cap}%，到 ${start}% 恢复"
-	fi
-	if [ "$last_desc" != "$_d" ]; then
-		set_desc "$_d"
-		last_desc="$_d"
-		log "状态：${_d}"
-	fi
+	refresh_desc
 
 	sleep "$loop"
 done

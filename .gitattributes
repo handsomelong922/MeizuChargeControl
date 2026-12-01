@@ -1,0 +1,9 @@
+# 模块脚本必须在 Android 上以 LF 运行；
+# Windows 下 core.autocrlf=true 会把检出内容转成 CRLF，
+# 导致 mksh 报 "not found" 而模块静默失效。
+* text=auto eol=lf
+
+# 二进制产物不做换行转换
+*.zip binary
+*.png binary
+*.jpg binary
