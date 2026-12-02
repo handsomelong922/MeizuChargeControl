@@ -33,6 +33,13 @@
 #
 # 4) 停充后 usb/online = 0，所以「是否插着充电器」只能用 VBUS 电压判断
 #      （dumpsys battery 的 powered 字段同样会变成 false，不可用）
+#
+# 5) v1.2.0 新增：自动周期性电量计校准
+#      长期停在 50%~55% 会让库仑计漂移，每 calibration_interval_days 天
+#      做一次「脉冲放电到 calibration_low -> 充满 100% 饱和保持 -> 回落到
+#      power_stop」的三阶段校准，然后写 last_calib_ts 重新计时。
+#      校准的放电阶段显式使用 cmd_discharging 脉冲（与 bypass_mode 无关），
+#      其余时间仍然严格保持 cmd_discharging=0 的纯旁路直供。
 # ==========================================================================
 
 MODDIR=${MODDIR:-${0%/*}}
@@ -40,9 +47,15 @@ MODDIR=${MODDIR:-${0%/*}}
 
 CONF="$MODDIR/config.conf"
 LOG="$MODDIR/log.log"
+LOG_TMP="$MODDIR/log.log.tmp"
 STATEF="$MODDIR/state"
 PROPF="$MODDIR/module.prop"
 PIDF="$MODDIR/qsc.pid"
+CALIB_TS="$MODDIR/last_calib_ts"
+CALIB_FILE="$MODDIR/calib.state"
+CALIB_TOP="$MODDIR/calib.topoff"
+CALIB_SNOOZE="$MODDIR/calib.snooze"
+CALIB_PAUSE="$MODDIR/calib.pause"
 
 PS=/sys/class/power_supply
 CHG=/sys/class/meizu/charger
@@ -95,10 +108,17 @@ is_num() {
 
 log() {
 	echo "$(date '+%Y-%m-%d %H:%M:%S') $*" >>"$LOG" 2>/dev/null
-	_max=$(cfg log_max 400)
-	_n=$(wc -l <"$LOG" 2>/dev/null | tr -d ' ')
+	# log_max_lines：超过上限时只保留最后 200 行（0 = 不限制）
+	_max=$(cfg log_max_lines "")
+	[ -z "$_max" ] && _max=$(cfg log_max 500)
+	is_num "$_max" || _max=500
+	[ "$_max" -le 0 ] && return 0
+	_n=$(wc -l <"$LOG" 2>/dev/null | tr -d ' \r')
 	if is_num "$_n" && [ "$_n" -gt "$_max" ]; then
-		tail -n "$_max" "$LOG" >"$LOG.tmp" 2>/dev/null && mv "$LOG.tmp" "$LOG"
+		# 默认保留最后 200 行；上限比 200 更小时按上限裁剪
+		_keep=200
+		[ "$_max" -lt 200 ] && _keep=$_max
+		tail -n "$_keep" "$LOG" >"$LOG_TMP" 2>/dev/null && mv -f "$LOG_TMP" "$LOG"
 	fi
 }
 
@@ -107,13 +127,40 @@ set_desc() {
 	sed -i "s|^description=.*|description=$1|" "$PROPF" 2>/dev/null
 }
 
+# 只在文案变化时写 module.prop，减少无谓的 IO
+desc_set() {
+	[ "$last_desc" = "$1" ] && return 0
+	set_desc "$1"
+	last_desc="$1"
+}
+
+now_ts() {
+	_t=$(date +%s 2>/dev/null | tr -d ' \r\n')
+	is_num "$_t" || _t=0
+	echo "$_t"
+}
+
+# 系统时钟是否可信（Android 未同步 NTP 时可能是 1970）
+clock_ok() {
+	[ "$(now_ts)" -ge 1700000000 ] 2>/dev/null
+}
+
+# 单调时钟秒数：校准耗时/饱和计时用它，避免 NTP 校时跳变导致误判
+uptime_s() {
+	_u=$(cut -d. -f1 /proc/uptime 2>/dev/null | tr -d ' \r\n')
+	is_num "$_u" || _u=0
+	echo "$_u"
+}
+
 # 状态落盘，便于重启后延续（格式 charging | stopped:level | stopped:temp）
 save_state() {
 	if [ "$state" = "stopped" ]; then
-		echo "stopped:${stop_reason}" >"$STATEF" 2>/dev/null
+		_new="stopped:${stop_reason}"
 	else
-		echo "charging" >"$STATEF" 2>/dev/null
+		_new="charging"
 	fi
+	[ "$(rd "$STATEF")" = "$_new" ] && return 0
+	echo "$_new" >"$STATEF" 2>/dev/null
 }
 
 # 是否插着充电器：停充时 usb/online=0，只能看 VBUS
@@ -130,6 +177,23 @@ is_plugged() {
 is_stopped() {
 	[ "$(rd "$N_HOLD")" = "1" ] && return 0
 	return 1
+}
+
+hold_on() {
+	[ "$(rd "$N_HOLD")" = "1" ] || wr "$N_HOLD" 1
+}
+
+hold_off() {
+	[ "$(rd "$N_HOLD")" = "0" ] || wr "$N_HOLD" 0
+}
+
+# 按 pulse_interval 累积，到点写一次 cmd_discharging=1（校准放电 / 旧版模式共用）
+pulse_accum() {
+	pulse_tick=$((pulse_tick + loop))
+	if [ "$pulse_tick" -ge "$pulse" ]; then
+		pulse_tick=0
+		wr "$N_DISCH" 1
+	fi
 }
 
 # ---------------------------------------------------------------- 停 / 充
@@ -177,6 +241,8 @@ start_charge() {
 	wr "$N_HOLD" 0
 	i=0
 	while [ $i -lt "$_to" ]; do
+		# 中途拔线就别再空等 / 别做无意义的旁路脉冲
+		is_plugged || return 1
 		ensure_disch_zero
 		if [ "$(rd "$N_USB_ON")" = "1" ]; then
 			wr "$N_HOLD" 0
@@ -193,6 +259,7 @@ start_charge() {
 	wr "$N_HOLD" 0
 	i=0
 	while [ $i -lt 4 ]; do
+		is_plugged || return 1
 		ensure_disch_zero
 		sleep 3
 		if [ "$(rd "$N_USB_ON")" = "1" ]; then
@@ -231,8 +298,14 @@ _cleaned=0
 cleanup() {
 	[ "$_cleaned" = "1" ] && return 0
 	_cleaned=1
+	# 校准中（含高温暂停）退出：留下 6 小时顺延标记，
+	# 避免重启后又从阶段 1 重跑
+	if [ -n "${calib_phase:-}" ] || [ -f "$CALIB_PAUSE" ]; then
+		echo $(( $(now_ts) + 6 * 3600 )) >"$CALIB_SNOOZE" 2>/dev/null
+	fi
 	ensure_disch_zero
 	wr "$N_HOLD" 0
+	rm -f "$LOG_TMP" "$CALIB_FILE" "$CALIB_TOP" "$CALIB_PAUSE" 2>/dev/null
 	if [ "$(rd "$PIDF")" = "$$" ]; then
 		rm -f "$PIDF" 2>/dev/null
 	fi
@@ -250,6 +323,16 @@ trap on_signal INT TERM HUP
 # 启动先归零，避免上次遗留状态导致充不进电
 wr "$N_HOLD" 0
 ensure_disch_zero
+
+# 首次安装保护：没有合法的 last_calib_ts 就从现在开始计时，
+# 避免刚刷入新版本就立刻触发一次完整校准
+_cal_ts=$(rd "$CALIB_TS")
+if ! is_num "$_cal_ts" || [ "$_cal_ts" -le 0 ]; then
+	# 系统时钟未同步 NTP 前不写（1970 时间戳会让 30 天后判断立刻成立）
+	if clock_ok; then
+		echo "$(now_ts)" >"$CALIB_TS" 2>/dev/null
+	fi
+fi
 
 # 状态文件格式：charging | stopped:level | stopped:temp
 st=$(rd "$STATEF")
@@ -277,6 +360,168 @@ mode_name() {
 	fi
 }
 
+# ---------------------------------------------------------------- 自动校准
+# calib.state 格式：<阶段>:<墙钟开始>:<开机秒开始>:<boot_id>
+#   1 = 放电至 calibration_low
+#   2 = 充满 100% + 饱和保持（calib.topoff 记录满电时刻）
+#   3 = 回落至 power_stop
+# 用 boot_id 区分「同一次开机内的服务重启」与「整机重启」：
+#   同一次开机 -> 用单调时钟算耗时，NTP 校时不影响；
+#   整机重启   -> 退回墙钟计算；时钟不可信则丢弃本次校准。
+calib_bootid() {
+	_b=$(cat /proc/sys/kernel/random/boot_id 2>/dev/null | tr -d ' \r\n')
+	echo "$_b"
+}
+
+calib_load() {
+	_c=$(rd "$CALIB_FILE")
+	calib_phase=${_c%%:*}
+	_r=${_c#*:}
+	calib_wall=${_r%%:*}
+	_r2=${_r#*:}
+	calib_up=${_r2%%:*}
+	calib_boot=${_r2#*:}
+	[ "$calib_boot" = "$_r2" ] && calib_boot=""
+	case "$calib_phase" in
+	1 | 2 | 3) ;;
+	*) calib_phase="" ;;
+	esac
+	is_num "$calib_wall" || calib_wall=""
+	is_num "$calib_up" || calib_up=""
+	[ -z "$calib_phase" ] || [ -n "$calib_wall" ] || calib_phase=""
+	if [ -n "$calib_phase" ]; then
+		if [ -n "$calib_boot" ] && [ "$calib_boot" = "$(calib_bootid)" ] && [ -n "$calib_up" ]; then
+			calib_base=$calib_up
+			calib_mono=1
+		elif [ -n "$calib_wall" ] && clock_ok; then
+			calib_base=$calib_wall
+			calib_mono=0
+		else
+			# 跨重启且时钟不可信：本次校准无法可靠计时，直接丢弃
+			rm -f "$CALIB_FILE" "$CALIB_TOP" 2>/dev/null
+			calib_phase=""
+			calib_mono=""
+		fi
+	fi
+}
+
+calib_set() {
+	calib_phase=$1
+	# 第二参数为 keep 时沿用阶段 1 的起始时间，否则从现在重新计时
+	if [ "$2" != "keep" ]; then
+		calib_wall=$(now_ts)
+		calib_up=$(uptime_s)
+		calib_boot=$(calib_bootid)
+		calib_base=$calib_up
+		calib_mono=1
+	fi
+	echo "$calib_phase:$calib_wall:$calib_up:$calib_boot" >"$CALIB_FILE" 2>/dev/null
+}
+
+calib_clear() {
+	rm -f "$CALIB_FILE" "$CALIB_TOP" "$CALIB_SNOOZE" "$CALIB_PAUSE" 2>/dev/null
+	calib_phase=""
+	calib_mono=""
+}
+
+# 中止校准：清空中间状态，并写 6 小时顺延标记。
+# 否则 last_calib_ts 未更新，下一轮循环会立刻从头再来一次校准。
+calib_abort() {
+	calib_clear
+	# 记录到「现在的 6 小时后」，而不是现在，方便 calib_due 直接比较
+	echo $(( $(now_ts) + 6 * 3600 )) >"$CALIB_SNOOZE" 2>/dev/null
+}
+
+# 高温暂停校准：把阶段进度挪到 calib.pause，温度恢复后原阶段继续。
+# 不写 snooze，也不丢弃进度，避免「中止 -> 立刻重跑」和「锁死在高电量」。
+calib_pause() {
+	if [ -f "$CALIB_FILE" ]; then
+		mv -f "$CALIB_FILE" "$CALIB_PAUSE" 2>/dev/null
+	fi
+	rm -f "$CALIB_TOP" 2>/dev/null
+	calib_phase=""
+	calib_mono=""
+}
+
+# 温度恢复后继续被暂停的校准；返回 0 表示已恢复
+calib_resume() {
+	[ -f "$CALIB_PAUSE" ] || return 1
+	mv -f "$CALIB_PAUSE" "$CALIB_FILE" 2>/dev/null || return 1
+	calib_load
+	[ -n "$calib_phase" ] || return 1
+	return 0
+}
+
+# 校准超时：从进入阶段 1 起累计，超时则中止并顺延一个周期
+# 用单调时钟（开机秒数）计算，NTP 校时跳变不会误判
+calib_elapsed() {
+	[ -n "$calib_base" ] || return 1
+	if [ "$calib_mono" = "1" ]; then
+		_now=$(uptime_s)
+	else
+		_now=$(now_ts)
+	fi
+	[ "$_now" -ge "$calib_base" ] || return 1
+	echo $((_now - calib_base))
+}
+
+calib_expired() {
+	_to_h=$(cfg calibration_timeout_hours 18)
+	is_num "$_to_h" || _to_h=18
+	[ "$_to_h" -le 0 ] && return 1
+	_el=$(calib_elapsed) || return 1
+	[ "$_el" -ge $((_to_h * 3600)) ]
+}
+
+# 当前是否到点该启动校准（仅判断，不改状态）
+calib_due() {
+	[ "$calib_on" = "1" ] || return 1
+	[ -n "$cap" ] || return 1
+	# 系统时钟不可信时绝不启动校准（否则 1970 时间戳会导致误判）
+	clock_ok || return 1
+	# 已有被高温暂停的校准：等它恢复，不要另起一次新的
+	[ -f "$CALIB_PAUSE" ] && return 1
+	_days=$(cfg calibration_interval_days 30)
+	is_num "$_days" || _days=30
+	[ "$_days" -lt 1 ] && return 1
+	# 上次因高温/拔线/超时中止时写的顺延标记
+	_sn=$(rd "$CALIB_SNOOZE")
+	if is_num "$_sn" && [ "$_sn" -gt "$(now_ts)" ]; then
+		return 1
+	fi
+	_last=$(rd "$CALIB_TS")
+	if ! is_num "$_last" || [ "$_last" -le 0 ]; then
+		# 时钟刚同步好、还没有基准时间：从当前时刻开始计时
+		echo "$(now_ts)" >"$CALIB_TS" 2>/dev/null
+		return 1
+	fi
+	_now=$(now_ts)
+	[ $((_now - _last)) -ge $((_days * 86400)) ] || return 1
+	_hour=$(cfg calibration_hour 2)
+	is_num "$_hour" || _hour=2
+	if [ "$_hour" -ge 0 ]; then
+		# 循环去掉前导 0：mksh 的 test 不认 "08"/"002" 这类八进制样式
+		while :; do
+			case "$_hour" in
+			0?*) _hour=${_hour#0} ;;
+			*) break ;;
+			esac
+		done
+		[ -z "$_hour" ] && _hour=0
+		_h=$(date +%H 2>/dev/null | tr -d ' \r\n')
+		is_num "$_h" || return 1
+		while :; do
+			case "$_h" in
+			0?*) _h=${_h#0} ;;
+			*) break ;;
+			esac
+		done
+		[ -z "$_h" ] && _h=0
+		[ "$_h" -ge "$_hour" ] || return 1
+	fi
+	return 0
+}
+
 # 停充保持：旁路模式只维持 hlos=1；旧版模式额外维持放电脉冲
 hold_and_pulse() {
 	hold_stop "$bypass"
@@ -291,11 +536,27 @@ hold_and_pulse() {
 	fi
 }
 
+# 温控停充：只停充、不放电（高温下强制放电会继续升温）
+hold_temp_stop() {
+	hold_on
+	ensure_disch_zero
+	pulse_tick=0
+}
+
 refresh_desc() {
 	if [ -n "$temp" ]; then
 		_t="${temp}℃"
 	else
 		_t="温度读取失败"
+	fi
+	if [ -n "$calib_phase" ]; then
+		case "$calib_phase" in
+		1) _d="[ 自动校准 1/3: 放电至${clow}% ] 当前 ${cap}%" ;;
+		2) _d="[ 自动校准 2/3: 充满100%饱和中 ] 当前 ${cap}%" ;;
+		3) _d="[ 自动校准 3/3: 回落至${stop}% ] 当前 ${cap}%" ;;
+		esac
+		desc_set "$_d"
+		return 0
 	fi
 	if [ "$state" = "charging" ]; then
 		if [ "$bypass" = "1" ]; then
@@ -368,8 +629,38 @@ while true; do
 		stop=110
 	fi
 
+	# 校准参数
+	calib_on=$(cfg calibration_switch 1)
+	case "$calib_on" in
+	1) ;;
+	*) calib_on=0 ;;
+	esac
+	clow=$(cfg calibration_low 30)
+	is_num "$clow" || clow=30
+	[ "$clow" -lt 5 ] && clow=5
+	[ "$clow" -ge "$stop" ] && clow=$((start - 5))
+	[ "$clow" -lt 5 ] && clow=5
+
+	calib_load
+
+	# 校准开关关闭：无论进行中还是高温暂停中，立即丢弃，不再恢复
+	if [ "$calib_on" != "1" ]; then
+		if [ -n "$calib_phase" ]; then
+			calib_abort
+			log "自动校准已关闭，中止进行中的校准"
+		fi
+		if [ -f "$CALIB_PAUSE" ]; then
+			calib_clear
+			log "自动校准已关闭，丢弃已暂停的校准"
+		fi
+	fi
+
 	# ---- 模块总开关 ----
 	if [ -f "$MODDIR/off" ] || [ -f "$MODDIR/disable" ]; then
+		if [ -n "$calib_phase" ] || [ -f "$CALIB_PAUSE" ]; then
+			calib_clear
+			log "模块已关闭，中止进行中的校准"
+		fi
 		if [ "$state" = "stopped" ] || [ "$(rd "$N_HOLD")" != "0" ] || [ "$(rd "$N_DISCH")" != "0" ]; then
 			# 未插电时不必等 usb/online 重新上线，直接清零即可
 			if is_plugged; then
@@ -392,6 +683,10 @@ while true; do
 
 	# ---- 未插电 ----
 	if ! is_plugged; then
+		if [ -n "$calib_phase" ] || [ -f "$CALIB_PAUSE" ]; then
+			calib_abort
+			log "校准期间充电器被拔出，中止校准"
+		fi
 		if [ "$state" = "stopped" ] || [ "$(rd "$N_HOLD")" != "0" ] || [ "$(rd "$N_DISCH")" != "0" ]; then
 			ensure_disch_zero
 			wr "$N_HOLD" 0
@@ -419,7 +714,20 @@ while true; do
 
 	# 温控停充期间温度读不到：按「仍处于高温」处理，只维持停充不放电
 	if [ "$state" = "stopped" ] && [ "$stop_reason" = "temp" ] && [ "$tsw" = "1" ] && [ -z "$temp" ]; then
-		hold_and_pulse
+		hold_temp_stop
+		refresh_desc
+		sleep "$loop"
+		continue
+	fi
+
+	# 校准期间温度读不到：无法判断是否过热，暂停校准并停充等温度恢复
+	if [ -n "$calib_phase" ] && [ "$tsw" = "1" ] && [ -z "$temp" ]; then
+		calib_pause
+		hold_temp_stop
+		state=stopped
+		stop_reason=temp
+		save_state
+		log "校准期间温度读取失败，暂停校准并进入温控停充"
 		refresh_desc
 		sleep "$loop"
 		continue
@@ -428,21 +736,23 @@ while true; do
 	if [ "$tsw" = "1" ] && [ -n "$temp" ]; then
 		# 高温：最高优先级，无论电量多少立即进入停充
 		if [ "$temp" -ge "$tstop" ]; then
+			if [ -n "$calib_phase" ]; then
+				calib_pause
+				log "校准期间温度 ${temp}℃ >= ${tstop}℃，暂停校准"
+			fi
 			if [ "$state" = "charging" ]; then
-				if enter_stop "$bypass"; then
-					state=stopped
-					stop_reason=temp
-					pulse_tick=0
-					save_state
-					log "温度 ${temp}℃ >= ${tstop}℃，进入$(mode_name)停充"
-				fi
+				hold_temp_stop
+				state=stopped
+				stop_reason=temp
+				save_state
+				log "温度 ${temp}℃ >= ${tstop}℃，进入温控旁路停充"
 			else
 				if [ "$stop_reason" != "temp" ]; then
 					stop_reason=temp
 					save_state
 					log "温度 ${temp}℃ >= ${tstop}℃，切换为温控停充"
 				fi
-				hold_and_pulse
+				hold_temp_stop
 			fi
 			refresh_desc
 			sleep "$loop"
@@ -452,13 +762,13 @@ while true; do
 		# 因温度停充：未降到 temperature_start 之前绝不恢复
 		if [ "$state" = "stopped" ] && [ "$stop_reason" = "temp" ]; then
 			if [ "$temp" -gt "$tstart" ]; then
-				hold_and_pulse
+				hold_temp_stop
 				refresh_desc
 				sleep "$loop"
 				continue
 			fi
 			if [ -n "$cap" ] && [ "$cap" -ge "$stop" ]; then
-				# 已降温但电量仍在停充线以上，转为电量停充继续旁路
+				# 已降温但电量仍在停充线以上，转为电量停充继续旁路；
 				stop_reason=level
 				save_state
 				log "温度 ${temp}℃ 已降至 ${tstart}℃，电量 ${cap}% >= ${stop}%，保持停充"
@@ -476,6 +786,113 @@ while true; do
 		fi
 	fi
 
+	# ---- 自动校准 ----
+	# 三阶段：1 放电至 calibration_low -> 2 充满并饱和保持 -> 3 回落至 power_stop
+	# 校准的放电阶段显式使用 cmd_discharging 脉冲，与 bypass_mode 无关
+	if [ -n "$calib_phase" ] && calib_expired; then
+		calib_abort
+		echo "$(now_ts)" >"$CALIB_TS" 2>/dev/null
+		ensure_disch_zero
+		wr "$N_HOLD" 1
+		state=stopped
+		stop_reason=level
+		save_state
+		log "校准超过 ${_to_h} 小时仍未完成，强制中止并顺延下一次校准"
+		refresh_desc
+		sleep "$loop"
+		continue
+	fi
+
+	if [ -n "$calib_phase" ]; then
+		case "$calib_phase" in
+		1)
+			# 放电至下限：hlos=1 锁死不充，按 pulse_interval 脉冲放电
+			state=stopped
+			stop_reason=level
+			if [ -n "$cap" ] && [ "$cap" -le "$clow" ]; then
+				calib_set 2 keep
+				rm -f "$CALIB_TOP" 2>/dev/null
+				start_charge >/dev/null 2>&1
+				ensure_disch_zero
+				state=charging
+				stop_reason=""
+				save_state
+				log "校准 1/3 完成：电量 ${cap}% <= ${clow}%，开始充满"
+			else
+				hold_on
+				pulse_accum
+			fi
+			;;
+		2)
+			# 充满 100% 后继续饱和充电 calibration_topoff_mins 分钟
+			state=charging
+			stop_reason=""
+			ensure_disch_zero
+			hold_off
+			_top=$(rd "$CALIB_TOP")
+			if [ -n "$cap" ] && [ "$cap" -ge 100 ]; then
+				_top_up=${_top%%:*}
+				_top_boot=${_top#*:}
+				is_num "$_top_up" || _top_up=""
+				# 重启过（boot_id 不同）意味着计时不可靠，重新计
+				if [ -z "$_top_up" ] || [ "$_top_boot" = "$_top" ] || [ "$_top_boot" != "$(calib_bootid)" ]; then
+					# 饱和计时用开机秒数，NTP 校时跳变不会影响
+					echo "$(uptime_s):$(calib_bootid)" >"$CALIB_TOP" 2>/dev/null
+					log "校准 2/3：已充满 100%，饱和保持开始"
+				else
+					_mins=$(cfg calibration_topoff_mins 15)
+					is_num "$_mins" || _mins=15
+					[ "$_mins" -lt 0 ] && _mins=0
+					_now_up=$(uptime_s)
+					if [ "$_now_up" -ge "$_top_up" ] && [ $((_now_up - _top_up)) -ge $((_mins * 60)) ]; then
+						calib_set 3 keep
+						log "校准 2/3 完成：饱和保持 ${_mins} 分钟，开始回落"
+					fi
+				fi
+			elif [ -n "$_top" ] && [ -n "$cap" ]; then
+				# 电量读数正常且确实掉到 100% 以下才重新计时；
+				# 节点瞬时读空（cap 为空）不能把饱和计时清掉
+				rm -f "$CALIB_TOP" 2>/dev/null
+			fi
+			save_state
+			;;
+		3)
+			# 回落到 power_stop，避免长期 100% 高压
+			state=stopped
+			stop_reason=level
+			if [ -n "$cap" ] && [ "$cap" -le "$stop" ]; then
+				calib_clear
+				echo "$(now_ts)" >"$CALIB_TS" 2>/dev/null
+				ensure_disch_zero
+				wr "$N_HOLD" 1
+				state=stopped
+				stop_reason=level
+				save_state
+				_cdays=$(cfg calibration_interval_days 30)
+				is_num "$_cdays" || _cdays=30
+				log "校准 3/3 完成：电量回落至 ${cap}%，恢复旁路直供，下次校准 ${_cdays} 天后"
+			else
+				hold_on
+				pulse_accum
+			fi
+			;;
+		esac
+		refresh_desc
+		sleep "$loop"
+		continue
+	fi
+
+	# 到点则启动校准（仅插电、有电量读数时）
+	if calib_due; then
+		calib_set 1
+		log "到达校准周期，开始自动校准：放电至 ${clow}%"
+		hold_on
+		pulse_tick=0
+		refresh_desc
+		sleep "$loop"
+		continue
+	fi
+
 	# ---- 电量控制 ----
 	# 恢复补电只要求「未处于高温保护区间」：
 	# temperature_start 是「因温度停充」的恢复线，不能拿来当补电门槛，
@@ -483,6 +900,16 @@ while true; do
 	temp_ok=0
 	if [ "$tsw" != "1" ] || [ -z "$temp" ] || [ "$temp" -lt "$tstop" ]; then
 		temp_ok=1
+	fi
+
+	# 高温暂停的校准：温度恢复后从原阶段继续，避免 80% 电量长期锁死
+	if [ "$calib_on" = "1" ] && { [ "$tsw" != "1" ] || [ -n "$temp" ]; }; then
+		if calib_resume; then
+			log "温度恢复，继续已暂停的自动校准（阶段 ${calib_phase}）"
+			refresh_desc
+			sleep "$loop"
+			continue
+		fi
 	fi
 
 	if [ "$state" = "charging" ]; then

@@ -53,12 +53,48 @@ cmd_discharging 有三个坑，都实测过：
 - resume_timeout：恢复充电最长等待秒数
 - loop_interval：主循环间隔秒数
 
+### 自动校准（v1.2.0 新增）
+
+长期锁在 50%~55% 会让库仑计漂移，模块默认每 30 天做一次完整校准：
+
+1. **阶段 1/3**：脉冲放电至 `calibration_low`（默认 30%）
+2. **阶段 2/3**：正常充满 100%，并继续饱和充电 `calibration_topoff_mins` 分钟
+3. **阶段 3/3**：再次脉冲放电回落至 `power_stop`（55%），然后恢复纯旁路直供
+
+校准期间 `description` 会显示 `[ 自动校准 1/3: 放电至30% ]` 等实时阶段。
+校准的放电阶段会显式写 `cmd_discharging=1` 脉冲，与 `bypass_mode` 无关；
+其余时间仍严格保持 `cmd_discharging=0`。
+
+- calibration_switch：1 开启（默认）/ 0 关闭
+- calibration_interval_days：校准周期天数（默认 30）
+- calibration_hour：允许启动校准的本地整点（默认 2 = 02:00 之后；-1 = 到期立即）
+- calibration_low：放电目标下限（默认 30）
+- calibration_topoff_mins：满电后饱和充电分钟数（默认 15）
+- calibration_timeout_hours：单次校准最长耗时（默认 18 小时，超时中止并顺延到下一周期）
+
+首次安装或 `last_calib_ts` 非法时会自动写入当前时间，不会刚刷入就触发校准。
+校准期间拔线、模块关闭会中止校准并顺延 6 小时（`calib.snooze`），
+避免「中止后立刻从头再来」；两个控制节点会归零，不会卡在放电状态。
+
+温度 >= `temperature_stop` 或温度读取失败时，校准会被**暂停**：
+阶段进度保存在 `calib.pause`，模块转入温控旁路停充；
+等温度降到 `temperature_start` 后自动从原阶段继续（不会从 30% 重跑）。
+
+校准超时、跨重启计时都用单调时钟（`/proc/uptime` + `boot_id`），
+NTP 校时跳变不会误判；系统时间未同步（1970）时不会启动校准。
+
+### 日志轮转（v1.2.0 新增）
+
+- log_max_lines：`log.log` 最大行数（默认 500，`0` = 不限制）
+- 超过上限时自动截取最后 200 行，先写 `log.log.tmp` 再原子覆盖
+
 ## 状态查看
 
 - 模块管理器里显示的 description 就是实时状态
   （充电中 / 旁路直供中 / 温控旁路停充 / 停充中 / 未插电 / 已关闭）
 - 日志：/data/adb/modules/meizu_charge_control/log.log
 - 日志只在状态切换时写入，旁路保持期间不会重复刷写
+- 日志超过 `log_max_lines` 会自动裁剪，长期挂机不会撑爆存储
 
 ## 临时开关
 
@@ -83,3 +119,5 @@ cmd_discharging 有三个坑，都实测过：
   不会因为降不到 temperature_start 而卡住；temperature_start 仅用于温控停充的恢复。
 - 温控停充期间若电池温度节点瞬时读取失败，模块会保持停充而不是恢复充电。
 - 旁路直供模式下全程不写 cmd_discharging，可避免内核 -110 超时。
+- 自动校准默认开启，30 天一次，凌晨 2 点后启动，约需 10~14 小时（路由器 USB 慢充）。
+  如果不想让它自动放电，把 `calibration_switch` 改成 0 即可。

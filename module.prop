@@ -1,6 +1,6 @@
 id=meizu_charge_control
 name=魅族定量停充 (Meizu Charge Control)
-version=1.1.0
-versionCode=2
+version=1.2.0
+versionCode=3
 author=handsomelong
-description=[ 启动中 ] 定量停充 + 纯旁路直供，默认 55% 停充 / 50% 补电。魅族 18 系列专用节点适配，配置 config.conf，日志 log.log。
+description=[ 启动中 ] 定量停充 + 纯旁路直供，默认 55% 停充 / 50% 补电，30 天自动校准电量计。魅族 18 系列专用节点适配，配置 config.conf，日志 log.log。

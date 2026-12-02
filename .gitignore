@@ -5,6 +5,13 @@ state
 disable
 off
 
+# Calibration runtime files
+last_calib_ts
+calib.state
+calib.topoff
+calib.pause
+calib.snooze
+
 # Local editor and OS files
 .DS_Store
 Thumbs.db
